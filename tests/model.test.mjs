@@ -145,3 +145,110 @@ test('Claude usage handles missing windows and rejects empty payloads', async ()
     assert.throws(() => parseClaudeUsageResponse({five_hour: null, seven_day: null}));
     assert.throws(() => parseClaudeUsageResponse('nope'));
 });
+
+test('parses Claude extra usage in minor units with its monthly reset', async () => {
+    const {parseClaudeUsageResponse, formatExtraUsage, formatMoney} = await import('../extension/model.js');
+    const snapshot = parseClaudeUsageResponse({
+        five_hour: {utilization: 10, resets_at: null},
+        seven_day: {utilization: 20, resets_at: null},
+        extra_usage: {is_enabled: true, monthly_limit: 50000, used_credits: 27140, utilization: 54, currency: 'usd'},
+        limits: [{kind: 'spend', group: 'monthly', percent: 54, resets_at: '2026-12-01T00:00:00.000Z'}],
+    });
+
+    assert.deepEqual(snapshot.extraUsage, {
+        usedMinor: 27140,
+        limitMinor: 50000,
+        currency: 'USD',
+        resetsAtMs: Date.parse('2026-12-01T00:00:00.000Z'),
+    });
+    assert.equal(
+        formatExtraUsage(snapshot.extraUsage),
+        `Extra usage · ${formatMoney(27140, 'USD')} / ${formatMoney(50000, 'USD')}`,
+    );
+    assert.match(formatMoney(27140, 'USD'), /271\.40/);
+});
+
+test('Claude extra usage is hidden when disabled or absent', async () => {
+    const {parseClaudeUsageResponse, formatExtraUsage} = await import('../extension/model.js');
+    const base = {five_hour: {utilization: 10, resets_at: null}};
+    assert.equal(parseClaudeUsageResponse(base).extraUsage, null);
+    assert.equal(parseClaudeUsageResponse({
+        ...base,
+        extra_usage: {is_enabled: false, monthly_limit: 50000, used_credits: 100},
+    }).extraUsage, null);
+
+    const unlimited = parseClaudeUsageResponse({
+        ...base,
+        extra_usage: {is_enabled: true, monthly_limit: null, used_credits: 1200, currency: null},
+        limits: [],
+    }).extraUsage;
+    assert.deepEqual(unlimited, {usedMinor: 1200, limitMinor: null, currency: 'USD', resetsAtMs: null});
+    assert.match(formatExtraUsage(unlimited), /^Extra usage · .*12\.00 used$/);
+    assert.equal(formatExtraUsage(null), '');
+});
+
+test('parses agy usage --json Gemini 5-hour and weekly buckets', async () => {
+    const {parseGeminiUsageResponse} = await import('../extension/model.js');
+    const snapshot = parseGeminiUsageResponse({
+        status: 'SUCCESS',
+        command: {
+            name: 'usage',
+            data: {
+                groups: [
+                    {
+                        name: 'Gemini Models',
+                        buckets: [
+                            {
+                                id: 'gemini-weekly',
+                                name: 'Weekly Limit Remaining',
+                                window: 'weekly',
+                                remaining_fraction: 0.9617,
+                                reset_time: '2026-12-15T16:25:59Z',
+                            },
+                            {
+                                id: 'gemini-5h',
+                                name: 'Five Hour Limit Remaining',
+                                window: '5h',
+                                remaining_fraction: 0.8736,
+                                reset_time: '2026-12-09T13:33:59Z',
+                            },
+                        ],
+                    },
+                    {
+                        name: 'Claude and GPT models',
+                        buckets: [
+                            {id: '3p-weekly', window: 'weekly', remaining_fraction: 1},
+                            {id: '3p-5h', window: '5h', remaining_fraction: 1},
+                        ],
+                    },
+                ],
+            },
+        },
+    }, null, 1234);
+
+    assert.equal(Math.round(snapshot.fiveHour?.remainingPercent ?? 0), 87);
+    assert.equal(snapshot.fiveHour?.resetAtMs, Date.parse('2026-12-09T13:33:59Z'));
+    assert.equal(Math.round(snapshot.weekly?.remainingPercent ?? 0), 96);
+    assert.equal(snapshot.weekly?.resetAtMs, Date.parse('2026-12-15T16:25:59Z'));
+    assert.equal(formatPanel(snapshot, 'Gemini'), 'Gemini 5h 87% · W 96%');
+});
+
+test('Gemini usage handles missing windows and rejects empty payloads', async () => {
+    const {parseGeminiUsageResponse} = await import('../extension/model.js');
+    const weeklyOnly = parseGeminiUsageResponse({
+        command: {
+            data: {
+                groups: [{
+                    name: 'Gemini Models',
+                    buckets: [{id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5}],
+                }],
+            },
+        },
+    });
+    assert.equal(weeklyOnly.fiveHour, null);
+    assert.equal(weeklyOnly.weekly?.remainingPercent, 50);
+    assert.equal(formatPanel(weeklyOnly, 'Gemini'), 'Gemini W 50%');
+
+    assert.throws(() => parseGeminiUsageResponse({command: {data: {groups: []}}}));
+    assert.throws(() => parseGeminiUsageResponse({}));
+});

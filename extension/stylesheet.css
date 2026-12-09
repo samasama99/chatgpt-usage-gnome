@@ -112,42 +112,6 @@
     margin: 2px 0 1px 0;
 }
 
-.usage-activity {
-    spacing: 7px;
-    padding: 3px 2px 1px 2px;
-}
-
-.usage-activity-heading {
-    spacing: 8px;
-}
-
-.usage-activity-title {
-    font-weight: 650;
-}
-
-.usage-activity-subtitle,
-.usage-activity-empty,
-.usage-activity-value {
-    opacity: 0.62;
-    font-size: 0.88em;
-}
-
-.usage-activity-rows {
-    spacing: 5px;
-}
-
-.usage-activity-row {
-    spacing: 10px;
-}
-
-.usage-activity-model {
-    font-weight: 550;
-}
-
-.usage-activity-value {
-    font-variant-numeric: tabular-nums;
-}
-
 .usage-footer-row {
     spacing: 8px;
 }

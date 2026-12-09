@@ -6,9 +6,8 @@ import GLib from 'gi://GLib';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {ModelActivityScanner} from './activity.js';
 import {createUsageSource} from './api.js';
-import {hasClaudeLogin, hasCodexLogin} from './auth.js';
+import {hasClaudeLogin, hasCodexLogin, hasGeminiLogin} from './auth.js';
 import {UsagePoller} from './poller.js';
 import {
     DEFAULT_PANEL_BACKGROUND_COLOR,
@@ -26,14 +25,12 @@ export default class AIUsageExtension extends Extension {
     private indicator: UsageIndicator | null = null;
     private pollers: UsagePoller[] = [];
     private providers: readonly ProviderId[] = [];
-    private activityScanner: ModelActivityScanner | null = null;
     private settings: Gio.Settings | null = null;
     private settingsSignalId = 0;
     private sleepSignalId = 0;
 
     override enable(): void {
         this.settings = this.getSettings();
-        this.activityScanner = new ModelActivityScanner();
 
         this.settingsSignalId = this.settings.connect(
             'changed',
@@ -54,9 +51,6 @@ export default class AIUsageExtension extends Extension {
 
         this.teardown();
         this.settings = null;
-
-        this.activityScanner?.clear();
-        this.activityScanner = null;
     }
 
     private resolveProviders(): readonly ProviderId[] {
@@ -64,6 +58,7 @@ export default class AIUsageExtension extends Extension {
         return resolveProviders(setting, {
             chatgpt: hasCodexLogin(),
             claude: hasClaudeLogin(),
+            gemini: hasGeminiLogin(),
         });
     }
 
@@ -78,12 +73,6 @@ export default class AIUsageExtension extends Extension {
             preferences,
             () => this.pollers.forEach(poller => poller.refreshIfStale()),
             () => this.pollers.forEach(poller => poller.forceRefresh()),
-            () => {
-                if (!this.settings?.get_boolean('show-local-activity'))
-                    return Promise.reject(new Error('Local activity is disabled.'));
-                return this.activityScanner?.scan(this.providers) ??
-                    Promise.reject(new Error('Activity scanner unavailable.'));
-            },
             () => this.openPreferences(),
         );
 
@@ -115,7 +104,6 @@ export default class AIUsageExtension extends Extension {
         if (settings === null) {
             return {
                 showPanelIcon: true,
-                showLocalActivity: true,
                 panelPosition: 'right',
                 panelBackgroundEnabled: false,
                 panelBackgroundColor: DEFAULT_PANEL_BACKGROUND_COLOR,
@@ -124,7 +112,6 @@ export default class AIUsageExtension extends Extension {
 
         return {
             showPanelIcon: settings.get_boolean('show-panel-icon'),
-            showLocalActivity: settings.get_boolean('show-local-activity'),
             panelPosition: normalizePanelPosition(settings.get_string('panel-position')),
             panelBackgroundEnabled: settings.get_boolean('panel-background-enabled'),
             panelBackgroundColor: normalizePanelColor(
@@ -135,15 +122,9 @@ export default class AIUsageExtension extends Extension {
 
     private onSettingChanged(key: string): void {
         if (key === 'providers') {
-            this.activityScanner?.clear();
             this.teardown();
             this.build();
             return;
-        }
-
-        if (key === 'show-local-activity' &&
-            !this.settings?.get_boolean('show-local-activity')) {
-            this.activityScanner?.clear();
         }
 
         const preferences = this.readPreferences();

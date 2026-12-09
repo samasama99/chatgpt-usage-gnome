@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import {AuthError, loadClaudeCredentials, loadCodexCredentials} from './auth.js';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+
+import {AuthError, findAgyBinary, loadClaudeCredentials, loadCodexCredentials} from './auth.js';
 import {HttpClient, type HttpResponse} from './http.js';
 import {
     parseClaudeUsageResponse,
+    parseGeminiUsageResponse,
     parseResetCreditsResponse,
     parseSubscriptionResponse,
     parseUsageResponse,
@@ -11,11 +15,14 @@ import {
 } from './model.js';
 import type {ProviderId} from './settings-model.js';
 
+Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async', 'communicate_utf8_finish');
+
 const CHATGPT_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
 const CHATGPT_RESET_CREDITS_URL = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits';
 const CHATGPT_SUBSCRIPTION_URL = 'https://chatgpt.com/backend-api/subscriptions';
 const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const SUBSCRIPTION_CACHE_MS = 6 * 60 * 60 * 1000;
+const AGY_COMMAND_TIMEOUT_SECONDS = 25;
 const USER_AGENT = 'chatgpt-usage-gnome/0.8.0';
 
 export type FetchErrorKind = 'auth' | 'rate-limit' | 'network' | 'server' | 'invalid-response';
@@ -42,12 +49,14 @@ function parseRetryAfter(value: string | null): number | null {
         return null;
 
     const numeric = Number(value);
-    if (Number.isFinite(numeric) && numeric >= 0)
+    if (Number.isFinite(numeric) && numeric > 0)
         return Math.ceil(numeric);
 
     const dateMs = Date.parse(value);
-    if (Number.isFinite(dateMs))
-        return Math.max(0, Math.ceil((dateMs - Date.now()) / 1000));
+    if (Number.isFinite(dateMs)) {
+        const delta = Math.ceil((dateMs - Date.now()) / 1000);
+        return delta > 0 ? delta : null;
+    }
 
     return null;
 }
@@ -256,6 +265,92 @@ export class ClaudeUsageApi implements UsageSource {
     }
 }
 
+export class GeminiUsageApi implements UsageSource {
+    readonly provider = 'gemini' as const;
+    private cancellable: Gio.Cancellable | null = null;
+    private disposed = false;
+
+    async fetch(): Promise<FetchResult> {
+        if (this.disposed)
+            return failure('network', 'Usage source is disposed.');
+
+        const agyBin = findAgyBinary();
+        if (agyBin === null)
+            return failure('auth', 'Antigravity CLI (`agy`) not found. Install `agy` and sign in.');
+
+        const cancellable = new Gio.Cancellable();
+        this.cancellable = cancellable;
+
+        let proc: Gio.Subprocess;
+        try {
+            proc = Gio.Subprocess.new(
+                [agyBin, 'usage', '--json'],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+            );
+        } catch {
+            this.cancellable = null;
+            return failure('auth', 'Unable to launch `agy usage --json`.');
+        }
+
+        const timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, AGY_COMMAND_TIMEOUT_SECONDS, () => {
+            cancellable.cancel();
+            proc.force_exit();
+            return GLib.SOURCE_REMOVE;
+        });
+
+        let stdout = '';
+        let stderr = '';
+        try {
+            const [out, err] = await proc.communicate_utf8_async(null, cancellable);
+            stdout = out ?? '';
+            stderr = err ?? '';
+        } catch {
+            return failure('network', 'Timed out or failed while running `agy usage`.');
+        } finally {
+            GLib.source_remove(timeoutId);
+            if (this.cancellable === cancellable)
+                this.cancellable = null;
+        }
+
+        const combinedErr = `${stderr}\n${stdout}`.toLowerCase();
+        if (!proc.get_successful()) {
+            if (combinedErr.includes('sign in') || combinedErr.includes('login') ||
+                combinedErr.includes('unauthenticated') || combinedErr.includes('401'))
+                return failure('auth', 'Antigravity login required. Open Antigravity or run `agy` to sign in.');
+            if (combinedErr.includes('429') || combinedErr.includes('rate limit') ||
+                combinedErr.includes('resource_exhausted'))
+                return failure('rate-limit', 'Gemini usage endpoint is rate limited.');
+            return failure('server', 'Antigravity CLI returned an error while fetching usage.');
+        }
+
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(stdout) as unknown;
+        } catch {
+            return failure('invalid-response', 'Antigravity CLI returned invalid JSON.');
+        }
+
+        try {
+            return {
+                ok: true,
+                usage: parseGeminiUsageResponse(parsed),
+            };
+        } catch {
+            return failure('invalid-response', 'Usage response format is not recognized.');
+        }
+    }
+
+    dispose(): void {
+        this.disposed = true;
+        this.cancellable?.cancel();
+        this.cancellable = null;
+    }
+}
+
 export function createUsageSource(provider: ProviderId): UsageSource {
-    return provider === 'claude' ? new ClaudeUsageApi() : new ChatGPTUsageApi();
+    if (provider === 'claude')
+        return new ClaudeUsageApi();
+    if (provider === 'gemini')
+        return new GeminiUsageApi();
+    return new ChatGPTUsageApi();
 }

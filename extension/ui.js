@@ -5,8 +5,7 @@ import GLib from 'gi://GLib';
 import St from 'gi://St';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
-import { compactModelActivity, displayModelName, formatTokenCount, formatUsd, } from './activity-model.js';
-import { formatAge, formatPanel, formatReset, progressScale } from './model.js';
+import { formatAge, formatExtraUsage, formatPanel, formatReset, progressScale, } from './model.js';
 import { PROVIDER_NAMES, PROVIDER_SHORT_NAMES, } from './settings-model.js';
 const VERTICAL_PROPS = 'orientation' in St.BoxLayout.prototype
     ? { orientation: Clutter.Orientation.VERTICAL }
@@ -50,10 +49,13 @@ class ProgressBar {
 }
 class UsageRow {
     actor;
+    defaultName;
+    title;
     value;
     reset;
     progress;
     constructor(name) {
+        this.defaultName = name;
         this.actor = new St.BoxLayout({
             ...VERTICAL_PROPS,
             style_class: 'usage-usage-card',
@@ -64,7 +66,7 @@ class UsageRow {
             style_class: 'usage-usage-header',
             x_expand: true,
         });
-        const title = new St.Label({
+        this.title = new St.Label({
             text: name,
             style_class: 'usage-usage-title',
             x_expand: true,
@@ -77,7 +79,7 @@ class UsageRow {
             x_align: Clutter.ActorAlign.END,
             y_align: Clutter.ActorAlign.CENTER,
         });
-        header.add_child(title);
+        header.add_child(this.title);
         header.add_child(this.value);
         this.progress = new ProgressBar();
         this.reset = new St.Label({
@@ -89,6 +91,7 @@ class UsageRow {
         this.actor.add_child(this.reset);
     }
     update(window, nowMs) {
+        this.title.text = window?.label ?? this.defaultName;
         if (window === null) {
             this.value.text = '--';
             this.progress.update(0);
@@ -98,113 +101,6 @@ class UsageRow {
         this.value.text = `${Math.round(window.remainingPercent)}%`;
         this.progress.update(window.remainingPercent);
         this.reset.text = formatReset(window.resetAtMs, nowMs);
-    }
-}
-class ModelActivitySection {
-    actor;
-    rows;
-    subtitle;
-    costLabel;
-    constructor() {
-        this.actor = new St.BoxLayout({
-            ...VERTICAL_PROPS,
-            style_class: 'usage-activity',
-            x_expand: true,
-        });
-        const heading = new St.BoxLayout({
-            ...HORIZONTAL_PROPS,
-            style_class: 'usage-activity-heading',
-            x_expand: true,
-        });
-        heading.add_child(new St.Label({
-            text: 'Local model activity',
-            style_class: 'usage-activity-title',
-            x_expand: true,
-        }));
-        this.subtitle = new St.Label({
-            text: 'Local · last 7 days',
-            style_class: 'usage-activity-subtitle',
-            x_align: Clutter.ActorAlign.END,
-        });
-        heading.add_child(this.subtitle);
-        this.rows = new St.BoxLayout({
-            ...VERTICAL_PROPS,
-            style_class: 'usage-activity-rows',
-            x_expand: true,
-        });
-        this.costLabel = new St.Label({
-            text: '',
-            style_class: 'usage-activity-subtitle',
-        });
-        this.actor.add_child(heading);
-        this.actor.add_child(this.costLabel);
-        this.actor.add_child(this.rows);
-        this.showLoading();
-    }
-    showLoading() {
-        this.clearRows();
-        this.costLabel.visible = false;
-        this.rows.add_child(new St.Label({
-            text: 'Reading local model activity…',
-            style_class: 'usage-activity-empty',
-        }));
-    }
-    showError() {
-        this.clearRows();
-        this.costLabel.visible = false;
-        this.rows.add_child(new St.Label({
-            text: 'Local model activity unavailable',
-            style_class: 'usage-activity-empty',
-        }));
-    }
-    update(snapshot) {
-        this.clearRows();
-        const sources = snapshot.sources.length > 0 ? snapshot.sources.join(' + ') : 'Local';
-        this.subtitle.text = `${sources} · ${snapshot.windowDays} days · ${formatTokenCount(snapshot.totalTokens)} tokens`;
-        if (snapshot.pricedTokens > 0) {
-            const coverage = snapshot.totalTokens > 0
-                ? Math.round(snapshot.pricedTokens / snapshot.totalTokens * 100)
-                : 0;
-            this.costLabel.text = coverage >= 100
-                ? `API equivalent · ${formatUsd(snapshot.apiEquivalentUsd)}`
-                : `API equivalent · ${formatUsd(snapshot.apiEquivalentUsd)} · ${coverage}% priced`;
-            this.costLabel.visible = true;
-        }
-        else {
-            this.costLabel.text = '';
-            this.costLabel.visible = false;
-        }
-        const rows = compactModelActivity(snapshot, 4);
-        if (rows.length === 0) {
-            this.rows.add_child(new St.Label({
-                text: 'No recent local model activity found',
-                style_class: 'usage-activity-empty',
-            }));
-            return;
-        }
-        for (const row of rows) {
-            const actor = new St.BoxLayout({
-                ...HORIZONTAL_PROPS,
-                style_class: 'usage-activity-row',
-                x_expand: true,
-            });
-            actor.add_child(new St.Label({
-                text: displayModelName(row.model),
-                style_class: 'usage-activity-model',
-                x_expand: true,
-                x_align: Clutter.ActorAlign.START,
-            }));
-            actor.add_child(new St.Label({
-                text: `${Math.round(row.sharePercent)}% · ${formatTokenCount(row.tokens)}`,
-                style_class: 'usage-activity-value',
-                x_align: Clutter.ActorAlign.END,
-            }));
-            this.rows.add_child(actor);
-        }
-    }
-    clearRows() {
-        for (const child of this.rows.get_children())
-            child.destroy();
     }
 }
 function errorText(error) {
@@ -226,7 +122,10 @@ function errorText(error) {
 function displayPlan(plan) {
     if (plan === null || plan.length === 0)
         return '';
-    return `${plan.charAt(0).toUpperCase() + plan.slice(1)} plan`;
+    const formatted = plan.charAt(0).toUpperCase() + plan.slice(1);
+    if (formatted.includes(' ') || /\bplan$/i.test(formatted))
+        return formatted;
+    return `${formatted} plan`;
 }
 function billingText(snapshot) {
     const activeUntil = snapshot?.planActiveUntilMs ?? null;
@@ -243,7 +142,17 @@ function billingText(snapshot) {
         return `Plan active until · ${formatted}`;
     return `Subscription date · ${formatted}`;
 }
-/** Usage cards and metadata for one provider (ChatGPT or Claude). */
+function shortDate(ms) {
+    return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+function extraUsageText(snapshot) {
+    const extra = snapshot?.extraUsage ?? null;
+    const text = formatExtraUsage(extra);
+    if (text.length === 0 || extra?.resetsAtMs == null)
+        return text;
+    return `${text} · resets ${shortDate(extra.resetsAtMs)}`;
+}
+/** Usage cards and metadata for one provider (ChatGPT, Claude, or Gemini). */
 class ProviderSection {
     actor;
     planLabel;
@@ -300,6 +209,7 @@ class ProviderSection {
         const meta = [
             resetCredits === null ? '' : `Reset credits · ${resetCredits}`,
             billingText(snapshot),
+            extraUsageText(snapshot),
         ].filter(text => text.length > 0);
         this.metaLabel.text = meta.join('  ·  ');
         this.metaLabel.visible = meta.length > 0;
@@ -320,21 +230,15 @@ export class UsageIndicator {
     footerLabel;
     onOpen;
     onRefresh;
-    onLoadActivity;
     onOpenPreferences;
-    activitySection;
-    activityDivider;
     states = new Map();
     popupTickId = 0;
     openStateSignalId = 0;
-    activityRequestId = 0;
-    destroyed = false;
     preferences;
-    constructor(iconPath, providers, preferences, onOpen, onRefresh, onLoadActivity, onOpenPreferences) {
+    constructor(iconPath, providers, preferences, onOpen, onRefresh, onOpenPreferences) {
         this.providers = providers;
         this.onOpen = onOpen;
         this.onRefresh = onRefresh;
-        this.onLoadActivity = onLoadActivity;
         this.onOpenPreferences = onOpenPreferences;
         this.preferences = preferences;
         const usageIcon = new Gio.FileIcon({
@@ -407,7 +311,6 @@ export class UsageIndicator {
             content.add_child(section.actor);
         });
         this.sections = sections;
-        this.activitySection = new ModelActivitySection();
         this.footerLabel = new St.Label({
             text: 'Not updated yet',
             style_class: 'usage-footer',
@@ -438,27 +341,14 @@ export class UsageIndicator {
             track_hover: true,
             y_align: Clutter.ActorAlign.CENTER,
         });
-        refreshButton.connect('clicked', () => {
-            this.onRefresh();
-            if (this.preferences.showLocalActivity)
-                this.refreshActivity();
-        });
+        refreshButton.connect('clicked', () => this.onRefresh());
         footer.add_child(refreshButton);
-        this.activityDivider = new St.Widget({
-            style_class: 'usage-section-divider',
-            height: 1,
-            x_expand: true,
-        });
-        content.add_child(this.activityDivider);
-        content.add_child(this.activitySection.actor);
         content.add_child(footer);
         contentItem.add_child(content);
         this.button.menu.addMenuItem(contentItem);
         this.openStateSignalId = this.button.menu.connect('open-state-changed', (_menu, open) => {
             if (open) {
                 this.onOpen();
-                if (this.preferences.showLocalActivity)
-                    this.refreshActivity();
                 this.startPopupTick();
                 this.render();
             }
@@ -472,10 +362,6 @@ export class UsageIndicator {
     applyPreferences(preferences) {
         this.preferences = preferences;
         this.panelIcon.visible = preferences.showPanelIcon;
-        this.activitySection.actor.visible = preferences.showLocalActivity;
-        this.activityDivider.visible = preferences.showLocalActivity;
-        if (!preferences.showLocalActivity)
-            this.activityRequestId += 1;
         if (preferences.panelBackgroundEnabled) {
             this.panelBox.set_style(`background-color: ${preferences.panelBackgroundColor}; ` +
                 'border-radius: 8px; padding: 2px 7px;');
@@ -512,19 +398,6 @@ export class UsageIndicator {
             section.update(this.states.get(provider) ?? null, nowMs);
         this.footerLabel.text = this.footerText(nowMs);
     }
-    refreshActivity() {
-        const requestId = ++this.activityRequestId;
-        this.activitySection.showLoading();
-        void this.onLoadActivity()
-            .then(snapshot => {
-            if (!this.destroyed && requestId === this.activityRequestId)
-                this.activitySection.update(snapshot);
-        })
-            .catch(() => {
-            if (!this.destroyed && requestId === this.activityRequestId)
-                this.activitySection.showError();
-        });
-    }
     startPopupTick() {
         this.stopPopupTick();
         this.popupTickId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => {
@@ -539,8 +412,6 @@ export class UsageIndicator {
         this.popupTickId = 0;
     }
     destroy() {
-        this.destroyed = true;
-        this.activityRequestId += 1;
         this.stopPopupTick();
         if (this.openStateSignalId !== 0) {
             this.button.menu.disconnect(this.openStateSignalId);

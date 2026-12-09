@@ -27,6 +27,25 @@ function claudeCredentialPaths() {
         GLib.build_filenamev([GLib.get_home_dir(), '.claude', '.credentials.json']),
     ]);
 }
+function agyBinaryCandidates() {
+    const envBin = (GLib.getenv('AGY_BIN') ?? '').trim();
+    const fromPath = GLib.find_program_in_path('agy') ?? '';
+    const home = GLib.get_home_dir();
+    return unique([
+        envBin,
+        fromPath,
+        GLib.build_filenamev([home, '.local', 'bin', 'agy']),
+        '/usr/local/bin/agy',
+        '/usr/bin/agy',
+    ]);
+}
+export function findAgyBinary() {
+    for (const path of agyBinaryCandidates()) {
+        if (GLib.file_test(path, GLib.FileTest.IS_EXECUTABLE))
+            return path;
+    }
+    return null;
+}
 function firstExisting(paths) {
     for (const path of paths) {
         if (GLib.file_test(path, GLib.FileTest.IS_REGULAR))
@@ -39,6 +58,9 @@ export function hasCodexLogin() {
 }
 export function hasClaudeLogin() {
     return firstExisting(claudeCredentialPaths()) !== null;
+}
+export function hasGeminiLogin() {
+    return findAgyBinary() !== null;
 }
 async function readJson(path, label) {
     let contents;

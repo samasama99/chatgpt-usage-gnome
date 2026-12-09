@@ -106,6 +106,7 @@ export function parseUsageResponse(value, fetchedAtMs = Date.now()) {
             : Math.max(0, Math.trunc(resetCreditsAvailable)),
         planActiveUntilMs: null,
         willRenew: null,
+        extraUsage: null,
         fetchedAtMs,
     };
 }
@@ -134,6 +135,39 @@ function parseClaudeWindow(value, windowSeconds) {
         windowSeconds,
     };
 }
+function nonNegativeMinor(value) {
+    const number = finiteNumber(value);
+    return number === null ? null : Math.max(0, Math.trunc(number));
+}
+/**
+ * Claude's `extra_usage` object: `{is_enabled, monthly_limit, used_credits,
+ * currency}` in minor units. A monthly `spend` row in `limits` carries the
+ * date the extra-usage allowance resets.
+ */
+function parseClaudeExtraUsage(value) {
+    const extra = value.extra_usage;
+    if (!isRecord(extra) || extra.is_enabled !== true)
+        return null;
+    const usedMinor = nonNegativeMinor(extra.used_credits);
+    const limitMinor = nonNegativeMinor(extra.monthly_limit);
+    if (usedMinor === null && limitMinor === null)
+        return null;
+    const currencyValue = extra.currency;
+    const currency = typeof currencyValue === 'string' && /^[A-Za-z]{3}$/.test(currencyValue.trim())
+        ? currencyValue.trim().toUpperCase()
+        : 'USD';
+    let resetsAtMs = null;
+    if (Array.isArray(value.limits)) {
+        for (const limit of value.limits) {
+            if (!isRecord(limit) || limit.kind !== 'spend' || typeof limit.resets_at !== 'string')
+                continue;
+            const parsed = Date.parse(limit.resets_at);
+            if (Number.isFinite(parsed) && (limit.group === 'monthly' || resetsAtMs === null))
+                resetsAtMs = parsed;
+        }
+    }
+    return { usedMinor, limitMinor, currency, resetsAtMs };
+}
 /**
  * Parse the Claude subscription usage response
  * (`five_hour` / `seven_day` objects with `utilization` in percent and an
@@ -153,6 +187,100 @@ export function parseClaudeUsageResponse(value, plan = null, fetchedAtMs = Date.
         resetCreditsAvailable: null,
         planActiveUntilMs: null,
         willRenew: null,
+        extraUsage: parseClaudeExtraUsage(value),
+        fetchedAtMs,
+    };
+}
+const AGY_FIVE_HOUR_SECONDS = 5 * 60 * 60;
+const AGY_WEEKLY_SECONDS = 7 * 24 * 60 * 60;
+function parseAgyResetTime(value) {
+    if (typeof value === 'string' && value.trim()) {
+        const parsed = Date.parse(value);
+        return Number.isFinite(parsed) ? parsed : null;
+    }
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0)
+        return value > 10_000_000_000 ? Math.trunc(value) : Math.trunc(value * 1000);
+    return null;
+}
+function parseAgyBucket(entry, windowSeconds) {
+    const fraction = finiteNumber(entry.remaining_fraction ?? entry.remainingFraction);
+    if (fraction === null)
+        return null;
+    const remainingPercent = clampPercent(fraction * 100);
+    const usedPercent = clampPercent(100 - remainingPercent);
+    return {
+        usedPercent,
+        remainingPercent,
+        resetAtMs: parseAgyResetTime(entry.reset_time ?? entry.resetTime),
+        windowSeconds,
+    };
+}
+function classifyAgyBucket(entry) {
+    const window = typeof entry.window === 'string' ? entry.window.toLowerCase() : '';
+    const id = typeof entry.id === 'string' ? entry.id.toLowerCase() : '';
+    const name = typeof entry.name === 'string' ? entry.name.toLowerCase() : '';
+    if (window === '5h' || window.includes('five') || id.includes('5h') || name.includes('five hour'))
+        return 'fiveHour';
+    if (window === 'weekly' || window.includes('week') || id.includes('weekly') || name.includes('weekly'))
+        return 'weekly';
+    return null;
+}
+function findGeminiGroup(groups) {
+    let firstValid = null;
+    for (const candidate of groups) {
+        if (!isRecord(candidate) || !Array.isArray(candidate.buckets))
+            continue;
+        if (firstValid === null)
+            firstValid = candidate;
+        const name = typeof candidate.name === 'string' ? candidate.name.toLowerCase() : '';
+        if (name.includes('gemini'))
+            return candidate;
+        const hasGeminiBucket = candidate.buckets.some(bucket => isRecord(bucket) && typeof bucket.id === 'string' && bucket.id.toLowerCase().includes('gemini'));
+        if (hasGeminiBucket)
+            return candidate;
+    }
+    return firstValid;
+}
+/**
+ * Parse `agy usage --json` output for the Gemini Models quota group
+ * (`5h` and `weekly` buckets with `remaining_fraction` and ISO `reset_time`).
+ */
+export function parseGeminiUsageResponse(value, plan = null, fetchedAtMs = Date.now()) {
+    if (!isRecord(value))
+        throw new Error('Usage response is not a JSON object.');
+    const command = isRecord(value.command) ? value.command : null;
+    const data = isRecord(command?.data)
+        ? command.data
+        : isRecord(value.data)
+            ? value.data
+            : value;
+    const rawGroups = data.groups;
+    if (!Array.isArray(rawGroups))
+        throw new Error('Usage response has no quota groups.');
+    const group = findGeminiGroup(rawGroups);
+    if (group === null || !Array.isArray(group.buckets))
+        throw new Error('Usage response contains no Gemini quota group.');
+    let fiveHour = null;
+    let weekly = null;
+    for (const entry of group.buckets) {
+        if (!isRecord(entry))
+            continue;
+        const kind = classifyAgyBucket(entry);
+        if (kind === 'fiveHour' && fiveHour === null)
+            fiveHour = parseAgyBucket(entry, AGY_FIVE_HOUR_SECONDS);
+        else if (kind === 'weekly' && weekly === null)
+            weekly = parseAgyBucket(entry, AGY_WEEKLY_SECONDS);
+    }
+    if (fiveHour === null && weekly === null)
+        throw new Error('Usage response contains no usable Gemini quota window.');
+    return {
+        fiveHour,
+        weekly,
+        plan: plan !== null && plan.trim() ? plan.trim() : null,
+        resetCreditsAvailable: null,
+        planActiveUntilMs: null,
+        willRenew: null,
+        extraUsage: null,
         fetchedAtMs,
     };
 }
@@ -172,17 +300,38 @@ export function progressScale(remainingPercent) {
         return 0;
     return Math.max(0, Math.min(1, remainingPercent / 100));
 }
-export function formatPanel(snapshot, prefix = null) {
+export function formatPanel(snapshot, prefix = null, defaultLabels = ['5h', 'W']) {
     const lead = prefix === null ? '' : `${prefix} `;
     if (snapshot === null)
-        return `${lead}5h -- · W --`;
+        return `${lead}${defaultLabels[0]} -- · ${defaultLabels[1]} --`;
+    const primaryLabel = snapshot.fiveHour?.shortLabel ?? defaultLabels[0];
+    const secondaryLabel = snapshot.weekly?.shortLabel ?? defaultLabels[1];
     const five = snapshot.fiveHour === null ? '--' : `${Math.round(snapshot.fiveHour.remainingPercent)}%`;
     const weekly = snapshot.weekly === null ? '--' : `${Math.round(snapshot.weekly.remainingPercent)}%`;
     if (snapshot.fiveHour === null && snapshot.weekly !== null)
-        return `${lead}W ${weekly}`;
+        return `${lead}${secondaryLabel} ${weekly}`;
     if (snapshot.weekly === null && snapshot.fiveHour !== null)
-        return `${lead}5h ${five}`;
-    return `${lead}5h ${five} · W ${weekly}`;
+        return `${lead}${primaryLabel} ${five}`;
+    return `${lead}${primaryLabel} ${five} · ${secondaryLabel} ${weekly}`;
+}
+/** Format a minor-unit amount (cents for USD) as currency, e.g. `$271.40`. */
+export function formatMoney(minor, currency) {
+    const major = minor / 100;
+    try {
+        return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(major);
+    }
+    catch {
+        return `${major.toFixed(2)} ${currency}`;
+    }
+}
+/** `Extra usage · $271.40 / $500.00`, or `Extra usage · $12.00 used` with no limit. */
+export function formatExtraUsage(extra) {
+    if (extra === null)
+        return '';
+    const used = formatMoney(extra.usedMinor ?? 0, extra.currency);
+    return extra.limitMinor === null
+        ? `Extra usage · ${used} used`
+        : `Extra usage · ${used} / ${formatMoney(extra.limitMinor, extra.currency)}`;
 }
 export function formatReset(resetAtMs, nowMs = Date.now()) {
     if (resetAtMs === null)

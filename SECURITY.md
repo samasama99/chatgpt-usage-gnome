@@ -1,6 +1,6 @@
 # Security
 
-AI Usage handles ChatGPT/Codex and Claude Code OAuth access tokens, so its security model is intentionally small.
+AI Usage handles ChatGPT/Codex and Claude Code OAuth access tokens, and delegates Gemini quota lookup to the local Antigravity CLI (`agy`), so its security model is intentionally small.
 
 ## Runtime behavior
 
@@ -9,33 +9,18 @@ The extension:
 - reads the existing Codex auth file and/or Claude Code credential file (`~/.claude/.credentials.json`);
 - extracts only the access token (plus the optional ChatGPT account ID and Claude plan name) needed for the usage request;
 - sends authenticated read-only requests only to fixed `chatgpt.com` usage/reset/subscription endpoints and the fixed `api.anthropic.com/api/oauth/usage` endpoint. Each token goes only to its own service;
+- for Gemini, runs `agy usage --json` directly without reading or handling any Google OAuth tokens itself;
 - uses the primary usage payload for reset counts when possible and only falls back to the reset-credit endpoint when the count is absent;
 - caches subscription metadata for six hours to avoid attaching sensitive credentials to unnecessary repeated requests;
 - refuses HTTP redirects for authenticated requests;
 - disables libsoup's authentication cache;
 - never writes, refreshes, copies, persists, or logs OAuth credentials;
-- runs no daemon or helper server; when OpenCode is installed, it may start `opencode stats` with a fixed argument vector while the popup is open;
+- runs no daemon or helper server, starts no subprocesses, and reads no local session logs;
 - sends no intentional analytics or telemetry.
-
-## Local session metadata
-
-The optional model-activity section reads recent Codex rollout JSONL files under `$CODEX_HOME/sessions` or `~/.codex/sessions`, and recent Claude Code session JSONL files under `~/.claude/projects`, only when the popup is opened.
-
-The Claude Code parser extracts only timestamps, message IDs, model names, and token counts from assistant messages.
-
-The Codex parser extracts only:
-
-- rollout timestamps;
-- turn IDs and model names from `turn_context` records;
-- response token totals from `token_usage_record` records.
-
-If `opencode` is available on the desktop session's PATH, the extension may also execute `opencode stats --days 7 --models` directly through `Gio.Subprocess`. It does not invoke a shell, pass user-controlled arguments, or expose credentials to that process. Only model names and aggregate token totals for the shown subscriptions (OpenAI and/or Anthropic) are merged into the local view.
-
-Prompt text, assistant responses, tool arguments/results, shell output, and workspace contents are not displayed or transmitted by the extension. Derived local totals remain in memory and are never sent anywhere.
 
 ## Trust boundary
 
-The extension trusts the local GNOME user session, the local Codex and Claude Code credential files, the operating-system TLS stack, `chatgpt.com`, and `api.anthropic.com`.
+The extension trusts the local GNOME user session, the local Codex and Claude Code credential files, the local `agy` binary, the operating-system TLS stack, `chatgpt.com`, and `api.anthropic.com`.
 
 A malicious process already running as the same desktop user can generally read the same credential file, so this extension is not intended to defend against a compromised user session.
 

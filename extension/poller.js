@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import GLib from 'gi://GLib';
 import { detectedConsumption } from './model.js';
-import { failureBackoffSeconds, isStale, nextSuccessSchedule, POPUP_STALE_AFTER_SECONDS } from './schedule.js';
+import { isStale, nextFailureDelaySeconds, nextSuccessSchedule, pollingProfileFor, } from './schedule.js';
 export class UsagePoller {
     api;
+    profile;
     onState;
     timerId = 0;
     stopped = true;
     inFlight = false;
     activityIndex = null;
     consecutiveFailures = 0;
+    backoffUntilMs = null;
     state;
     constructor(source, onState) {
         this.api = source;
+        this.profile = pollingProfileFor(source.provider);
         this.onState = onState;
         this.state = { provider: source.provider, usage: null, lastSuccessMs: null, error: null, updating: false };
     }
@@ -32,17 +35,24 @@ export class UsagePoller {
         }
         this.api.dispose();
     }
-    refreshIfStale(maxAgeSeconds = POPUP_STALE_AFTER_SECONDS) {
-        if (!this.stopped && !this.inFlight && isStale(this.state.lastSuccessMs, maxAgeSeconds))
+    inBackoff(nowMs = Date.now()) {
+        return this.backoffUntilMs !== null && nowMs < this.backoffUntilMs;
+    }
+    refreshIfStale(maxAgeSeconds = this.profile.popupStaleAfterSeconds) {
+        const nowMs = Date.now();
+        if (!this.stopped && !this.inFlight && !this.inBackoff(nowMs) &&
+            isStale(this.state.lastSuccessMs, maxAgeSeconds, nowMs))
             void this.refreshNow();
     }
     refreshAfterResume() {
-        if (!this.stopped)
+        if (!this.stopped && !this.inBackoff())
             void this.refreshNow();
     }
     forceRefresh() {
-        if (!this.stopped)
-            void this.refreshNow();
+        if (this.stopped)
+            return;
+        this.backoffUntilMs = null;
+        void this.refreshNow();
     }
     emit(patch) {
         this.state = { ...this.state, ...patch };
@@ -79,15 +89,17 @@ export class UsagePoller {
             if (detectedConsumption(previous, result.usage))
                 this.activityIndex = 0;
             this.consecutiveFailures = 0;
+            this.backoffUntilMs = null;
             this.emit({ usage: result.usage, lastSuccessMs: nowMs, error: null, updating: false });
-            const schedule = nextSuccessSchedule(nowMs, this.activityIndex, result.usage);
+            const schedule = nextSuccessSchedule(nowMs, this.activityIndex, result.usage, this.profile);
             this.activityIndex = schedule.nextActivityIndex;
             this.schedule(schedule.delaySeconds);
             return;
         }
         this.consecutiveFailures += 1;
+        const delaySeconds = nextFailureDelaySeconds(result.error.kind, result.error.retryAfterSeconds, this.consecutiveFailures);
+        this.backoffUntilMs = nowMs + delaySeconds * 1000;
         this.emit({ error: result.error, updating: false });
-        this.schedule(result.error.retryAfterSeconds ??
-            failureBackoffSeconds(this.consecutiveFailures));
+        this.schedule(delaySeconds);
     }
 }
